@@ -94,12 +94,25 @@ struct AppUpdatesTests {
         let data = Data(
             """
             {"resultCount": 2, "results": [
-              {"bundleId": "net.shinyfrog.bear", "version": "3.0.4", "trackViewUrl": "https://apps.apple.com/app/id1"},
-              {"bundleId": "com.example.NoVersion"}
+              {"bundleId": "net.shinyfrog.bear", "version": "3.0.4", "trackViewUrl": "https://apps.apple.com/app/id1",
+               "kind": "mac-software", "minimumOsVersion": "12.4"},
+              {"bundleId": "net.whatsapp.WhatsApp", "version": "26.47.74", "trackViewUrl": "https://apps.apple.com/app/id2",
+               "kind": "software", "minimumOsVersion": "15.5"},
+              {"bundleId": "com.example.Plain", "version": "1.0", "trackViewUrl": "https://apps.apple.com/app/id3"},
+              {"bundleId": "com.example.NoVersion"},
+              {"bundleId": "net.shinyfrog.bear", "version": "4.0", "trackViewUrl": "https://apps.apple.com/app/id4", "kind": "software"}
             ]}
             """.utf8)
         let found = AppUpdates.parseAppStore(data)
-        #expect(found.count == 1)
+        #expect(found.count == 3)
+        #expect(
+            found["net.shinyfrog.bear"]
+                == .init(version: "3.0.4", page: URL(string: "https://apps.apple.com/app/id1")!, isMacOnly: true, minimumSystem: "12.4"))
+        // One shared with iPhone and iPad gives their version and the macOS they need.
+        #expect(found["net.whatsapp.whatsapp"]?.isMacOnly == false)
+        // One that doesn't say what it's for is a Mac app's, as the lookup asks for those.
+        #expect(found["com.example.plain"]?.isMacOnly == true)
+        // A Mac app's own listing wins over one shared with iPhone and iPad, whichever comes first.
         #expect(found["net.shinyfrog.bear"]?.version == "3.0.4")
     }
 
@@ -112,6 +125,18 @@ struct AppUpdatesTests {
         let urls = await asked.urls
         #expect(urls.count == 3)
         #expect(urls.allSatisfy { $0.query?.contains("country=in") == true })
+    }
+
+    @Test func remembersAppsTheAppStoreLookupCouldntBeAskedAbout() async {
+        let ids = (0..<60).map { "com.example.App\($0)" }
+        let listings = await AppUpdates.appStoreVersions(ids, region: "US") { request in
+            guard request.url!.query!.contains("App0,") else { throw URLError(.notConnectedToInternet) }
+            return Data(
+                #"{"results": [{"bundleId": "com.example.App1", "version": "2.0", "trackViewUrl": "https://apps.apple.com/app/id1"}]}"#.utf8
+            )
+        }
+        #expect(listings.found.keys.sorted() == ["com.example.app1"])
+        #expect(listings.unreached == Set((50..<60).map { "com.example.app\($0)" }))
     }
 
     @Test func parsesCasksByTheAppsTheyInstall() {
@@ -158,7 +183,7 @@ struct AppUpdatesTests {
     @Test func appStoreAppsAreComparedWithTheStore() async {
         let page = URL(string: "https://apps.apple.com/app/id1")!
         var catalog = AppUpdates.Catalog()
-        catalog.appStore["com.example.bear"] = ("3.0.4", page)
+        catalog.appStore = { .init(found: ["com.example.bear": .init(version: "3.0.4", page: page)], unreached: ["com.example.away"]) }
         let bear = app("Bear", id: "com.example.Bear", appStore: true)
         let status = await AppUpdates.status(
             of: bear, info: .init(shortVersion: "3.0.3", build: "1", feed: nil), catalog: catalog, fetch: { _ in Data() })
@@ -167,6 +192,11 @@ struct AppUpdatesTests {
             of: app("Gone", id: "com.example.Gone", appStore: true), info: .init(shortVersion: "1", build: "1", feed: nil),
             catalog: catalog, fetch: { _ in Data() })
         #expect(missing == .unknown("Not found in the App Store"))
+        // Not known to be missing when the lookup couldn't be asked.
+        let away = await AppUpdates.status(
+            of: app("Away", id: "com.example.Away", appStore: true), info: .init(shortVersion: "1", build: "1", feed: nil),
+            catalog: catalog, fetch: { _ in Data() })
+        #expect(away == .unknown("Couldn't reach the App Store"))
     }
 
     @Test func readsTheAppStoresOwnUpdates() throws {
@@ -284,8 +314,8 @@ struct AppUpdatesTests {
             "net.whatsapp.whatsapp": .init(version: "26.1", page: page, versionID: 7),
             "com.tinyspeck.slackmacgap": .init(version: "4.52", page: page, versionID: 5),
         ]
-        // The listing says newer, but the App Store doesn't offer it.
-        catalog.appStore["com.apple.keynote"] = ("15.4.2", page)
+        // The listing says newer, but it can be hours old, and the App Store doesn't offer it.
+        catalog.appStore = { .init(found: ["com.apple.keynote": .init(version: "15.4.2", page: page)]) }
         func status(_ id: String, _ info: AppUpdates.AppInfo) async -> AppUpdates.Status {
             await AppUpdates.status(of: app(id, id: id, appStore: true), info: info, catalog: catalog, fetch: { _ in Data() })
         }
@@ -301,11 +331,186 @@ struct AppUpdatesTests {
         let keynote = await status("com.apple.Keynote", .init(shortVersion: "15.4", build: "1", feed: nil))
         #expect(isUpToDate(keynote))
 
-        // Without a recent App Store check, as when signed out, an empty list says nothing.
+        // Without a recent App Store check, as when signed out, an empty list says nothing, and
+        // nor does the lookup while there's a list.
         catalog.storeUpdates = [:]
         catalog.storeListIsStale = true
         #expect(
             await status("com.apple.Keynote", .init(shortVersion: "15.4", build: "1", feed: nil)) == .unknown(AppUpdates.storeNotChecking))
+        // Without a list at all, the lookup does.
+        catalog.storeUpdates = nil
+        catalog.storeListIsStale = false
+        #expect(
+            await status("com.apple.Keynote", .init(shortVersion: "15.4", build: "1", feed: nil))
+                == .available(.init(source: .appStore(page: page), latest: "15.4.2", installed: "15.4")))
+    }
+
+    @Test func saysWhyAnAppStoreAppsReleaseIsntKnown() async {
+        let page = URL(string: "https://apps.apple.com/app/id1")!
+        var catalog = AppUpdates.Catalog()
+        catalog.system = "14.6"
+        catalog.appStore = {
+            .init(found: [
+                "com.example.shared": .init(version: "2.0", page: page, isMacOnly: false),
+                "com.example.new": .init(version: "2.0", page: page, minimumSystem: "15.0"),
+            ])
+        }
+        let info = AppUpdates.AppInfo(shortVersion: "1.0", build: "1", feed: nil)
+        func status(_ id: String) async -> AppUpdates.Status {
+            await AppUpdates.status(of: app(id, id: id, appStore: true), info: info, catalog: catalog) { _ in Data() }
+        }
+        // Without the App Store's own list to go by.
+        #expect(await status("com.example.shared") == .unknown("Couldn't read its Mac release in the App Store"))
+        #expect(await status("com.example.new") == .unknown("Its latest release needs macOS 15.0"))
+        #expect(await status("com.example.gone") == .unknown("Not found in the App Store"))
+        // With it, what it offers this Mac is what there is.
+        catalog.storeUpdates = [:]
+        #expect(isUpToDate(await status("com.example.new")))
+    }
+
+    /// A Mac app's page in the App Store, as it's laid out, with `mac` its line under Compatibility.
+    private func macPage(version: String, label: String? = nil, system: String = "macOS 12.1 or later", mac: String? = nil) -> Data {
+        let label = label ?? "Version \(version)"
+        let lines = [#"**iPhone**\nRequires iOS 15.5 or later."#] + (mac.map { [#"**Mac**\n"# + $0] } ?? [])
+        let compatibility = lines.map { #"{"linkableText": {"styledText": {"rawText": "\#($0)"}}}"# }.joined(separator: ", ")
+        return Data(
+            """
+            <html><div data-testid="serialized-server-data"></div>\
+            <script type="application/json" id="serialized-server-data">\
+            {"data": [{"a": {"shelfMapping": {"related": {"items": []}}},\
+            "data": {"aside": {"mostRecentVersion": {"items": [{"primarySubtitle": "Version 99.0"}]}},\
+            "shelfMapping": {"mostRecentVersion": {"items": [\
+            {"primarySubtitle": "\(label)", "secondarySubtitle": "Fri Dec 04 2026 00:14:39 GMT+0000"}]},\
+            "information": {"items": [{"$kind": "Annotation", "title": "Compatibility", "items": [\(compatibility)]}]}}}}]}\
+            </script><script id=software-application type="application/ld+json">\
+            {"@type": "SoftwareApplication", "operatingSystem": "\(system)"}</script></html>
+            """.utf8)
+    }
+
+    @Test func readsTheMacsReleaseFromItsPage() {
+        #expect(AppUpdates.parseMacPage(macPage(version: "26.47.73")) == .init(version: "26.47.73", minimumSystem: "12.1"))
+        // In the region's own words.
+        #expect(
+            AppUpdates.parseMacPage(macPage(version: "3.0.7", label: "バージョン3.0.7", system: "macOS 12.4 以降"))
+                == .init(version: "3.0.7", minimumSystem: "12.4"))
+        #expect(AppUpdates.parseMacPage(macPage(version: "", label: "3.0.7-es verzió"))?.version == "3.0.7")
+        #expect(AppUpdates.parseMacPage(macPage(version: "", label: "Version 3.0.7 (1284)"))?.version == "3.0.7")
+        #expect(AppUpdates.parseMacPage(macPage(version: "", label: "Version 12"))?.version == "12")
+        // Only digits a version is written in, and only one number that could be it.
+        #expect(AppUpdates.parseMacPage(macPage(version: "٢٦٫٤٧")) == nil)
+        #expect(AppUpdates.parseMacPage(macPage(version: "", label: "Build 12 of 40")) == nil)
+        #expect(AppUpdates.parseMacPage(macPage(version: "26.47.73", system: "Mac")) == .init(version: "26.47.73", minimumSystem: nil))
+        // Named, or as older ones were called.
+        #expect(AppUpdates.parseMacPage(macPage(version: "1.0", system: "macOS Sonoma 14.0 or later"))?.minimumSystem == "14.0")
+        #expect(AppUpdates.parseMacPage(macPage(version: "1.0", system: "OS X 10.13 or later"))?.minimumSystem == "10.13")
+        // The Mac's line under Compatibility, which says when it needs Apple silicon.
+        let silicon = [
+            "Requires macOS\u{a0}26.4 or later and a Mac with Apple\u{a0}M1\u{a0}chip or later.",
+            "macOS\u{a0}26.4以降とApple\u{a0}M1以降のチップを搭載したMacが必要です。",
+            "Erfordert macOS\u{a0}26.4 (oder neuer) und einen Mac mit Apple M1-Chip (oder neuer).",
+        ]
+        for line in silicon {
+            #expect(
+                AppUpdates.parseMacPage(macPage(version: "2.3", system: "Mac", mac: line))
+                    == .init(version: "2.3", minimumSystem: "26.4", needsAppleSilicon: true))
+        }
+        #expect(
+            AppUpdates.parseMacPage(macPage(version: "2.3", mac: "Requires macOS 12.1 or later."))
+                == .init(version: "2.3", minimumSystem: "12.1", needsAppleSilicon: false))
+        #expect(AppUpdates.parseMacPage(Data("<html>Not found</html>".utf8)) == nil)
+        #expect(AppUpdates.parseMacPage(Data()) == nil)
+        let page = URL(string: "https://apps.apple.com/in/app/whatsapp-messenger/id310633997?uo=4")!
+        #expect(AppUpdates.macPage(of: page).absoluteString == "https://apps.apple.com/in/app/whatsapp-messenger/id310633997?platform=mac")
+    }
+
+    @Test func theMacsReleaseIsReadFromItsPageBeforeTheLookup() async {
+        let page = URL(string: "https://apps.apple.com/app/id1")!
+        let asked = AskedURLs()
+        // A shared listing gives the iPhone's version; the Mac's page gives the Mac's.
+        let shared = AppUpdates.StoreListing(version: "26.47.74", page: page, isMacOnly: false, minimumSystem: "15.5")
+        let page26 = macPage(version: "26.47.73")
+        let found = await AppUpdates.macRelease(of: shared) { request in
+            await asked.add(request.url!)
+            return page26
+        }
+        #expect(found == .init(version: "26.47.73", minimumSystem: "12.1"))
+        #expect(await asked.urls.map(\.query) == ["platform=mac"])
+        // Without the page, a shared listing says nothing, and a Mac app's own does, unless only
+        // the page will do.
+        let failing: AppUpdates.Fetch = { _ in throw URLError(.badServerResponse) }
+        #expect(await AppUpdates.macRelease(of: shared, fetch: failing) == nil)
+        let mac = AppUpdates.StoreListing(version: "3.0.7", page: page, minimumSystem: "12.4")
+        #expect(await AppUpdates.macRelease(of: mac, fetch: failing) == .init(version: "3.0.7", minimumSystem: "12.4"))
+        #expect(await AppUpdates.macRelease(of: mac, pageOnly: true, fetch: failing) == nil)
+        // A page that doesn't say which macOS it needs goes by a Mac app's own listing.
+        let unsaid = macPage(version: "3.0.8", system: "Mac")
+        #expect(await AppUpdates.macRelease(of: mac) { _ in unsaid } == .init(version: "3.0.8", minimumSystem: "12.4"))
+        // A release that needs a newer macOS, or Apple silicon, isn't one this Mac gets.
+        func unmet(_ release: AppUpdates.MacRelease, _ system: String, appleSilicon: Bool = true) -> String? {
+            AppUpdates.unmet(release, system: system, appleSilicon: appleSilicon)
+        }
+        #expect(unmet(.init(version: "3.0.7", minimumSystem: "12.4"), "27.2") == nil)
+        #expect(unmet(.init(version: "3.0.7", minimumSystem: "12.4"), "12.4.0") == nil)
+        #expect(unmet(.init(version: "3.0.7", minimumSystem: "12.4"), "12.3") == "Its latest release needs macOS 12.4")
+        #expect(unmet(.init(version: "3.0.7", minimumSystem: nil), "11.0") == nil)
+        let m1 = AppUpdates.MacRelease(version: "2.3", minimumSystem: "15.5", needsAppleSilicon: true)
+        #expect(unmet(m1, "15.5") == nil)
+        #expect(unmet(m1, "15.5", appleSilicon: false) == "Its latest release needs a Mac with Apple silicon")
+    }
+
+    @Test func aCurrentAppStoreListDecidesWhatThePageCantSay() async {
+        let page = URL(string: "https://apps.apple.com/app/id1")!
+        var catalog = AppUpdates.Catalog()
+        catalog.system = "15.5"
+        catalog.isAppleSilicon = false
+        catalog.storeUpdates = [:]
+        catalog.appStore = {
+            .init(found: [
+                "com.example.game": .init(version: "2.0", page: page),
+                "com.example.shared": .init(version: "9.0", page: page, isMacOnly: false),
+            ])
+        }
+        let info = AppUpdates.AppInfo(shortVersion: "1.0", build: "1", feed: nil)
+        func status(_ id: String, info: AppUpdates.AppInfo = info, _ page: Data) async -> AppUpdates.Status {
+            await AppUpdates.status(of: app(id, id: id, appStore: true), info: info, catalog: catalog) { _ in page }
+        }
+        // A release for Apple silicon isn't one an Intel Mac gets.
+        let m1 = macPage(version: "2.0", mac: "Requires macOS 15.0 or later and a Mac with Apple M1 chip or later.")
+        #expect(isUpToDate(await status("com.example.game", m1)))
+        catalog.isAppleSilicon = true
+        #expect(await status("com.example.game", m1) == .available(.init(source: .appStore(page: page), latest: "2.0", installed: "1.0")))
+        // Nor is one whose page doesn't say what it needs, for an app shared with iPhone and iPad.
+        #expect(isUpToDate(await status("com.example.shared", macPage(version: "2.0", system: "Mac"))))
+        // An app without a version is as the list says.
+        let unversioned = AppUpdates.AppInfo(shortVersion: nil, build: "1", feed: nil)
+        #expect(isUpToDate(await status("com.example.game", info: unversioned, m1)))
+        // Without the list, the page is all there is to go by.
+        catalog.storeUpdates = nil
+        catalog.isAppleSilicon = false
+        #expect(await status("com.example.game", m1) == .unknown("Its latest release needs a Mac with Apple silicon"))
+    }
+
+    @Test func anUpdateTheAppStoreHasntFoundYetIsStillOne() async {
+        let page = URL(string: "https://apps.apple.com/app/id310633997")!
+        var catalog = AppUpdates.Catalog()
+        catalog.system = "27.2"
+        // The App Store last checked before this release, so its list doesn't have it.
+        catalog.storeUpdates = [:]
+        catalog.appStore = {
+            .init(found: ["net.whatsapp.whatsapp": .init(version: "26.47.74", page: page, isMacOnly: false, minimumSystem: "15.5")])
+        }
+        let whatsapp = app("WhatsApp", id: "net.whatsapp.WhatsApp", appStore: true)
+        let info = AppUpdates.AppInfo(shortVersion: "26.46.10", build: "1", feed: nil)
+        let page26 = macPage(version: "26.47.73")
+        let status = await AppUpdates.status(of: whatsapp, info: info, catalog: catalog) { _ in page26 }
+        #expect(status == .available(.init(source: .appStore(page: page), latest: "26.47.73", installed: "26.46.10")))
+        // Even while the App Store isn't checking.
+        catalog.storeListIsStale = true
+        let stale = await AppUpdates.status(of: whatsapp, info: info, catalog: catalog) { _ in page26 }
+        #expect(stale == status)
+        // Up to date once that release is installed, though the iPhone's is newer.
+        let current = AppUpdates.AppInfo(shortVersion: "26.47.73", build: "1", feed: nil)
+        #expect(isUpToDate(await AppUpdates.status(of: whatsapp, info: current, catalog: catalog) { _ in page26 }))
     }
 
     private func isUpToDate(_ status: AppUpdates.Status) -> Bool {

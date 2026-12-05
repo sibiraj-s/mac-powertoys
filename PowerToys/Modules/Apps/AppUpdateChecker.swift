@@ -105,14 +105,16 @@ final class AppUpdateChecker {
             guard let brew else { return [:] }
             return await AppUpdates.installedCasks(brew: brew)
         }
-        // The App Store's own list when it can be read, its public listing only otherwise.
+        // The App Store's own list, and its public listings, which its list can lag behind. Those
+        // are looked up beside the other checks too, and waited for only by its apps.
         let pending = storeUpdates()
-        let storeIDs = pending == nil ? apps.filter(\.isAppStore).map(\.bundleID) : []
-        let store = storeIDs.isEmpty ? [:] : await AppUpdates.appStoreVersions(storeIDs, fetch: fetch)
+        let storeIDs = apps.filter(\.isAppStore).map(\.bundleID)
+        let store = Task { storeIDs.isEmpty ? .init() : await AppUpdates.appStoreVersions(storeIDs, fetch: fetch) }
         // Started only when an app needs it, then shared.
         let caskCatalog = Shared { await AppUpdates.caskCatalog(fetch: fetch) }
         var catalog = AppUpdates.Catalog(
-            storeUpdates: pending, appStore: store, casks: { await casks.value }, caskCatalog: { await caskCatalog.value() })
+            storeUpdates: pending, appStore: { await store.value }, casks: { await casks.value },
+            caskCatalog: { await caskCatalog.value() })
         // The App Store fills its list only when it checks, which it can't while signed out.
         catalog.storeListIsStale = pending != nil && !AppUpdates.isRecent(storeLastCheck())
         return catalog

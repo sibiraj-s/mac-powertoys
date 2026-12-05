@@ -158,14 +158,57 @@ nonisolated enum AppUpdates {
         /// The App Store hasn't checked for updates lately, as when signed out, so its list being
         /// empty says nothing.
         var storeListIsStale = false
-        /// The App Store's public listing, used only without its own list.
-        var appStore: [String: (version: String, page: URL)] = [:]
+        /// The App Store's public listings. Its own list can lag a day or more behind them, so an
+        /// update listed here that it hasn't found yet is still one. Waited for only by its apps.
+        var appStore: @Sendable () async -> StoreListings = { .init() }
+        /// This Mac's macOS version, which a listing's release may need a newer one than.
+        var system = AppUpdates.currentSystem
+        /// Whether this Mac has Apple silicon, which a listing's release may need.
+        var isAppleSilicon = AppUpdates.currentIsAppleSilicon
         /// Casks by the app bundle name they install, such as "Firefox.app", lowercased. Asked
         /// for only when an app has no feed to answer, as listing them can take a while.
         var casks: @Sendable () async -> [String: Cask] = { [:] }
         /// Homebrew's public list of casks, keyed the same way, for apps Homebrew didn't install.
         /// Asked for only when nothing else answers, as it's a large download.
         var caskCatalog: @Sendable () async -> [String: Cask] = { [:] }
+    }
+
+    /// An app's public listing in the App Store.
+    struct StoreListing: Equatable, Sendable {
+        let version: String
+        let page: URL
+        /// Whether the listing is a Mac app's own. A listing shared with iPhone and iPad gives
+        /// their version and the macOS they need, which the Mac's release needn't share.
+        var isMacOnly = true
+        var minimumSystem: String?
+    }
+
+    /// The listings a lookup found, by bundle ID lowercased.
+    struct StoreListings: Sendable {
+        var found: [String: StoreListing] = [:]
+        /// Apps the lookup couldn't be asked about, so whether they're listed isn't known.
+        var unreached: Set<String> = []
+    }
+
+    /// The Mac's release of an app the App Store lists: its version, the oldest macOS it runs on,
+    /// when that's said, and whether it needs Apple silicon.
+    struct MacRelease: Equatable, Sendable {
+        let version: String
+        let minimumSystem: String?
+        var needsAppleSilicon = false
+    }
+
+    static var currentSystem: String {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+    }
+
+    /// Whether this Mac has Apple silicon, asked of the hardware so an app run under Rosetta
+    /// gets the same answer.
+    static var currentIsAppleSilicon: Bool {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        return sysctlbyname("hw.optional.arm64", &value, &size, nil, 0) == 0 && value == 1
     }
 
     /// A Homebrew cask: its version now, and the one Homebrew installed, written the same way.
@@ -209,24 +252,41 @@ nonisolated enum AppUpdates {
     /// The App Store for its apps, then the app's own update services, then Homebrew.
     static func status(of app: InstalledApp, info: AppInfo, catalog: Catalog, fetch: Fetch) async -> Status {
         if app.isAppStore {
-            // What the App Store itself offers: its listing's version can be one this Mac isn't
-            // offered, and an update can keep the same version and change only the build.
-            if catalog.storeListIsStale { return .unknown(storeNotChecking) }
-            if let updates = catalog.storeUpdates {
-                // A listed release that's installed, or older than the one that is, isn't an
-                // update; the App Store's release IDs only grow.
-                let listed = updates[app.bundleID.lowercased()]
-                guard let update = listed, !isInstalled(update.versionID, installed: info.storeVersionID) else {
-                    let installed = info.shortVersion
-                    return .upToDate(Found(source: .appStore(page: storeUpdatesPage), latest: installed ?? "", installed: installed))
-                }
+            let id = app.bundleID.lowercased()
+            // An update the App Store itself has found, which can keep the version and change
+            // only the build. One that's installed, or older than the one that is, isn't one;
+            // the App Store's release IDs only grow.
+            if let update = catalog.storeUpdates?[id], !isInstalled(update.versionID, installed: info.storeVersionID) {
                 return .available(
                     Found(
                         source: .appStore(page: update.page ?? storeUpdatesPage), latest: update.version ?? "",
                         installed: info.shortVersion))
             }
-            guard let entry = catalog.appStore[app.bundleID.lowercased()] else { return .unknown("Not found in the App Store") }
-            return compare(entry.version, with: info.shortVersion, source: .appStore(page: entry.page))
+            // The App Store finds updates only when it checks, about daily, and can miss one
+            // for days, even checking after it's out: the Mac's release on its page says what
+            // it will find. The lookup's answer, which can be hours old and name a release this
+            // Mac isn't offered, does only without the App Store's list to go by. With a list
+            // that's current, a release is gone by only when it's known to run on this Mac, and
+            // an app without a version to compare is as the list says.
+            let listChecked = catalog.storeUpdates != nil && !catalog.storeListIsStale
+            let listings = await catalog.appStore()
+            let listing = listings.found[id]
+            if let listing, info.shortVersion != nil || !listChecked,
+                let release = await macRelease(of: listing, pageOnly: catalog.storeUpdates != nil, fetch: fetch)
+            {
+                if let unmet = unmet(release, system: catalog.system, appleSilicon: catalog.isAppleSilicon) {
+                    if !listChecked { return .unknown(unmet) }
+                } else if release.minimumSystem != nil || !listChecked {
+                    return compare(release.version, with: info.shortVersion, source: .appStore(page: listing.page))
+                }
+            }
+            if catalog.storeListIsStale { return .unknown(storeNotChecking) }
+            guard catalog.storeUpdates != nil else {
+                if listing != nil { return .unknown("Couldn't read its Mac release in the App Store") }
+                return .unknown(listings.unreached.contains(id) ? "Couldn't reach the App Store" : "Not found in the App Store")
+            }
+            let installed = info.shortVersion
+            return .upToDate(Found(source: .appStore(page: storeUpdatesPage), latest: installed ?? "", installed: installed))
         }
         var problem: String?
         for service in services {
@@ -389,41 +449,156 @@ nonisolated enum AppUpdates {
         return now.timeIntervalSince(check) < 7 * 24 * 60 * 60
     }
 
-    /// The App Store's versions of these apps, asked 50 at a time, from the store of the Mac's region.
+    /// The App Store's versions of these apps, asked 50 at a time, all at once, from the store of
+    /// the Mac's region.
     static func appStoreVersions(
-        _ bundleIDs: [String], region: String = Locale.current.region?.identifier ?? "US", fetch: Fetch
-    ) async -> [String: (version: String, page: URL)] {
-        var found: [String: (version: String, page: URL)] = [:]
-        for start in stride(from: 0, to: bundleIDs.count, by: 50) {
-            var components = URLComponents(string: "https://itunes.apple.com/lookup")!
-            components.queryItems = [
-                .init(name: "bundleId", value: bundleIDs[start..<min(start + 50, bundleIDs.count)].joined(separator: ",")),
-                .init(name: "entity", value: "macSoftware"),
-                .init(name: "country", value: region.lowercased()),
-            ]
-            guard let url = components.url, let data = try? await fetch(URLRequest(url: url)) else { continue }
-            found.merge(parseAppStore(data)) { first, _ in first }
+        _ bundleIDs: [String], region: String = Locale.current.region?.identifier ?? "US", fetch: @escaping Fetch
+    ) async -> StoreListings {
+        let batches = stride(from: 0, to: bundleIDs.count, by: 50).map { Array(bundleIDs[$0..<min($0 + 50, bundleIDs.count)]) }
+        return await withTaskGroup(of: ([String], [String: StoreListing]?).self) { group in
+            for batch in batches {
+                group.addTask {
+                    var components = URLComponents(string: "https://itunes.apple.com/lookup")!
+                    components.queryItems = [
+                        .init(name: "bundleId", value: batch.joined(separator: ",")),
+                        .init(name: "entity", value: "macSoftware"),
+                        .init(name: "country", value: region.lowercased()),
+                    ]
+                    guard let url = components.url, let data = try? await fetch(URLRequest(url: url)) else { return (batch, nil) }
+                    return (batch, parseAppStore(data))
+                }
+            }
+            var listings = StoreListings()
+            for await (batch, found) in group {
+                guard let found else {
+                    listings.unreached.formUnion(batch.map { $0.lowercased() })
+                    continue
+                }
+                listings.found.merge(found, uniquingKeysWith: preferred)
+            }
+            return listings
         }
-        return found
     }
 
-    /// Versions by bundle ID, lowercased, from a lookup's JSON.
-    static func parseAppStore(_ data: Data) -> [String: (version: String, page: URL)] {
+    /// Of two listings for one app, a Mac app's own, which gives the Mac's release.
+    private static func preferred(_ first: StoreListing, _ second: StoreListing) -> StoreListing {
+        first.isMacOnly || !second.isMacOnly ? first : second
+    }
+
+    /// Listings by bundle ID, lowercased, from a lookup's JSON.
+    static func parseAppStore(_ data: Data) -> [String: StoreListing] {
         struct Response: Decodable {
             struct Result: Decodable {
                 let bundleId: String?
                 let version: String?
                 let trackViewUrl: URL?
+                let kind: String?
+                let minimumOsVersion: String?
             }
             let results: [Result]
         }
         guard let response = try? JSONDecoder().decode(Response.self, from: data) else { return [:] }
-        var found: [String: (version: String, page: URL)] = [:]
+        var found: [String: StoreListing] = [:]
         for result in response.results {
             guard let id = result.bundleId, let version = result.version, let page = result.trackViewUrl else { continue }
-            found[id.lowercased()] = (version, page)
+            let listing = StoreListing(
+                version: version, page: page, isMacOnly: result.kind.map { $0 == "mac-software" } ?? true,
+                minimumSystem: result.minimumOsVersion)
+            let key = id.lowercased()
+            found[key] = found[key].map { preferred($0, listing) } ?? listing
         }
         return found
+    }
+
+    /// The Mac's release in a listing. It's read from the listing's page, which is kept a quarter
+    /// of an hour at most, where the lookup's answer can be hours old. Without the page, a Mac
+    /// app's own listing does, unless `pageOnly`; one shared with iPhone and iPad gives theirs,
+    /// so for that it's nil.
+    static func macRelease(of listing: StoreListing, pageOnly: Bool = false, fetch: Fetch) async -> MacRelease? {
+        let lookup = listing.isMacOnly ? MacRelease(version: listing.version, minimumSystem: listing.minimumSystem) : nil
+        if let data = try? await fetch(URLRequest(url: macPage(of: listing.page))), let read = parseMacPage(data) {
+            return MacRelease(
+                version: read.version, minimumSystem: read.minimumSystem ?? lookup?.minimumSystem,
+                needsAppleSilicon: read.needsAppleSilicon)
+        }
+        return pageOnly ? nil : lookup
+    }
+
+    /// Why a release doesn't run on a Mac with macOS `system`; nil when it does, as far as it says.
+    static func unmet(_ release: MacRelease, system: String, appleSilicon: Bool) -> String? {
+        if let minimum = release.minimumSystem, compareVersions(system, minimum, ignoringTrailingZeros: true) == .orderedAscending {
+            return "Its latest release needs macOS \(minimum)"
+        }
+        return release.needsAppleSilicon && !appleSilicon ? "Its latest release needs a Mac with Apple silicon" : nil
+    }
+
+    /// The listing's page as it shows the Mac's release.
+    static func macPage(of page: URL) -> URL {
+        var components = URLComponents(url: page, resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "platform", value: "mac")]
+        return components?.url ?? page
+    }
+
+    /// The Mac's release from its page in the App Store: the version under What's New, and what
+    /// it says the Mac needs. The page isn't made to be read like this, so anything not where
+    /// it's looked for makes it nil, and the App Store's own list is gone by instead.
+    static func parseMacPage(_ data: Data) -> MacRelease? {
+        guard let html = String(data: data, encoding: .utf8),
+            let server = script("serialized-server-data", in: html),
+            let json = try? JSONSerialization.jsonObject(with: Data(server.utf8))
+        else { return nil }
+        // The app's own shelves, the ones with What's New.
+        let shelves: [String: Any]? = first(in: json) { key, value in
+            guard key == "shelfMapping", let shelves = value as? [String: Any], shelves["mostRecentVersion"] != nil else { return nil }
+            return shelves
+        }
+        let items = (shelves?["mostRecentVersion"] as? [String: Any])?["items"] as? [[String: Any]]
+        guard let subtitle = items?.lazy.compactMap({ $0["primarySubtitle"] as? String }).first,
+            let version = version(in: subtitle)
+        else { return nil }
+        // Under Compatibility, a line per device, the Mac's in bold: "**Mac**\nRequires macOS 26.4
+        // or later and a Mac with Apple M1 chip or later.", in the region's words. The macOS is
+        // also in the page's summary for search engines.
+        let mac: String? = first(in: shelves?["information"]) { key, value in
+            guard key == "rawText", let text = value as? String, text.hasPrefix("**Mac**") else { return nil }
+            return text
+        }
+        let summary = script("software-application", in: html)
+            .flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+            .flatMap { $0["operatingSystem"] as? String }
+        let system = [mac, summary].lazy.compactMap { $0.flatMap(minimumSystem(in:)) }.first
+        let appleSilicon = mac?.contains(/Apple\s*M[0-9]/) ?? false
+        return MacRelease(version: version, minimumSystem: system, needsAppleSilicon: appleSilicon)
+    }
+
+    /// The macOS in "Requires macOS 14.0 or later", which can be named, as in "macOS Sonoma 14.0",
+    /// or be an older one's "OS X 10.13".
+    private static func minimumSystem(in text: String) -> String? {
+        text.firstMatch(of: /(?:macOS|OS\s*X)[^0-9]{0,20}?([0-9]+(?:\.[0-9]+)*)/).map { String($0.output.1) }
+    }
+
+    /// The version in "Version 3.0.7", in the region's own words, which can put it either side of
+    /// the word; the release's date is in another field. A dotted number is the version, and a
+    /// lone one only when there's nothing else.
+    private static func version(in subtitle: String) -> String? {
+        let numbers = subtitle.matches(of: /[0-9]+(?:\.[0-9]+)*/).map { String($0.output) }
+        return numbers.first { $0.contains(".") } ?? (numbers.count == 1 ? numbers[0] : nil)
+    }
+
+    /// What's in the page's script with this ID, quoted or not.
+    private static func script(_ id: String, in html: String) -> String? {
+        var rest = html[...]
+        while let open = rest.range(of: "<script") {
+            guard let close = rest[open.upperBound...].firstIndex(of: ">"),
+                let end = rest.range(of: "</script>", range: rest.index(after: close)..<rest.endIndex)
+            else { return nil }
+            let tag = rest[open.upperBound..<close]
+            if tag.firstMatch(of: /\sid=["']?([^"'\s>]+)/).map({ String($0.output.1) }) == id {
+                return String(rest[rest.index(after: close)..<end.lowerBound])
+            }
+            rest = rest[end.upperBound...]
+        }
+        return nil
     }
 
     // MARK: Google Update
