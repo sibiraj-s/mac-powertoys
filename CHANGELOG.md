@@ -1,5 +1,16 @@
 # powertoys
 
+## 1.11.0
+
+### Minor Changes
+
+- 5894bf9: Apps can check for updates daily or weekly at a set time and notify you of new ones. Set the schedule from the bell on the Apps page. Each update is notified once, and a check missed while the Mac was asleep or the app was closed runs when it wakes or opens.
+
+### Patch Changes
+
+- 758d886: Apps finds App Store updates before the App Store's own list does by checking each app's App Store page for its Mac release. Releases that need a newer macOS, or Apple silicon on an Intel Mac, are left out.
+- 074b56e: Lanes keeps a display's rows when it's turned off, unplugged or slow to wake, and restores their order, stacks and widths when it returns. It also puts back windows that macOS moves while displays come and go.
+
 ## 1.10.1
 
 ### Patch Changes
