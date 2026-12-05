@@ -123,6 +123,9 @@ final class LanesController {
     /// Even, so each window keeps a whole number of points of it on every side.
     static let gaps = [0, 4, 8, 12, 16, 24]
     static let placesKey = "lanes.places"
+    /// How long after displays change, or the Mac wakes, macOS may go on moving and resizing
+    /// windows by itself, in seconds.
+    static let reshuffleTime: TimeInterval = 5
 
     /// Where a window was put and where it was before, kept on disk while Lanes runs. If the
     /// app goes away without putting windows back, the next start finds them by these.
@@ -198,6 +201,8 @@ final class LanesController {
     @ObservationIgnored private var isAsleep = false
     /// When the Mac or its displays last woke.
     @ObservationIgnored private var wokeAt = Date.distantPast
+    /// Each display's place at the last look, to tell when they change.
+    @ObservationIgnored private var lastDisplays: [String: CGRect]?
     @ObservationIgnored private let now: () -> Date
     /// When each process with an arranged window started, which doesn't change, asked once.
     @ObservationIgnored private var starts: [pid_t: Date] = [:]
@@ -266,6 +271,7 @@ final class LanesController {
         let kept = defaults.data(forKey: Self.placesKey).flatMap { try? JSONDecoder().decode([SavedPlace].self, from: $0) } ?? []
         recovering = kept.filter { ProcessStart.isSame($0.pid, startedAt: $0.started, read: startTime) }
         starts = [:]
+        lastDisplays = nil
         saved = nil
         if lookingNow {
             refresh()
@@ -434,7 +440,7 @@ final class LanesController {
         dragPointer = point
         switch windows.draggedWindow() {
         case .window(let id, let frame):
-            if let target = board.dropTarget(of: id, at: frame, pointer: point) {
+            if let target = board.dropTarget(of: id, at: frame, pointer: point, now: now()) {
                 dropZone.show(at: target)
             } else {
                 dropZone.hide()
@@ -487,9 +493,18 @@ final class LanesController {
 
     /// Whether to leave the windows be: the Mac is asleep, or a display with a row has only
     /// just gone. It's looked for again in a moment; one still gone after a few seconds, or
-    /// longer just after waking, has its rows given up. With no display at all there's nowhere
-    /// for the rows to go, and they're kept however long that lasts.
+    /// longer just after waking, has its rows put away until it's back, and its windows join
+    /// the displays left meanwhile. With no display at all there's nowhere for the windows to
+    /// go, and they're left be however long that lasts.
     private func waitsForADisplay(_ snapshot: LaneSnapshot) -> Bool {
+        let waits = isWaitingForADisplay(snapshot)
+        // macOS may be moving windows about all the while, and for a while after: the first
+        // look at them once the wait is over mustn't take that for the user's doing.
+        if waits { board.expectReshuffle(until: now().addingTimeInterval(Self.reshuffleTime)) }
+        return waits
+    }
+
+    private func isWaitingForADisplay(_ snapshot: LaneSnapshot) -> Bool {
         // Waking looks at everything afresh.
         guard !isAsleep else { return true }
         guard board.isMissingADisplay(in: snapshot) else {
@@ -543,6 +558,7 @@ final class LanesController {
         isAsleep = false
         wokeAt = now()
         displayGoneAt = nil
+        board.expectReshuffle(until: wokeAt.addingTimeInterval(Self.reshuffleTime))
         // Apps asked while the Mac was going to sleep may not have answered.
         windows.askAgain()
         setNeedsRefresh()
@@ -588,6 +604,12 @@ final class LanesController {
 
     private func current() -> LaneSnapshot {
         var snapshot = windows.snapshot()
+        // macOS moves and resizes windows by itself as displays come, go or change size.
+        let displays = Dictionary(snapshot.displays.map { ($0.key, $0.frame) }) { first, _ in first }
+        if let lastDisplays, lastDisplays != displays {
+            board.expectReshuffle(until: now().addingTimeInterval(Self.reshuffleTime))
+        }
+        lastDisplays = displays
         recover(in: snapshot)
         for index in snapshot.windows.indices {
             if let asked = unsettled[snapshot.windows[index].id]?.asked {
@@ -606,7 +628,7 @@ final class LanesController {
     }
 
     private func arrange(_ snapshot: LaneSnapshot) {
-        let moves = board.layout(snapshot, afterDrag: wasDragging)
+        let moves = board.layout(snapshot, afterDrag: wasDragging, now: now())
         wasDragging = false
         if slideDuration > .zero, moves.contains(where: { $0.slide != nil }) {
             slide(moves)

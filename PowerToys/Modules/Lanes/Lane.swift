@@ -8,6 +8,9 @@ nonisolated struct Lane: Equatable {
         /// Top to bottom.
         var ids: [Int]
         var width: CGFloat
+        /// The width the column had before a display too narrow for it made it narrower, which
+        /// it has again once there's room, as when a display comes back at its full size.
+        var wanted: CGFloat? = nil
     }
 
     enum Side: Equatable {
@@ -81,7 +84,7 @@ nonisolated struct Lane: Equatable {
         return Seat(
             mates: columns[index].ids.filter { $0 != id }, row: row,
             before: columns[..<index].reversed().flatMap(\.ids), after: columns[(index + 1)...].flatMap(\.ids),
-            width: columns[index].width)
+            width: columns[index].wanted ?? columns[index].width)
     }
 
     /// Whether any window a seat was among is in this row, so the seat means something here.
@@ -132,16 +135,20 @@ nonisolated struct Lane: Equatable {
         if contains(id) { focus = id }
     }
 
-    /// Sets the width of a window's column, and so of everything stacked with it.
-    mutating func setWidth(_ width: CGFloat, of id: Int) {
+    /// Sets the width of a window's column, and so of everything stacked with it. `keepingWanted`
+    /// is for a width the window took on a display too narrow for the column, which still gets
+    /// its own width back on a wider one, unless this one is wider still.
+    mutating func setWidth(_ width: CGFloat, of id: Int, keepingWanted: Bool = false) {
         guard let index = column(of: id) else { return }
         columns[index].width = width
+        if !keepingWanted || width >= columns[index].wanted ?? 0 { columns[index].wanted = nil }
     }
 
     /// Makes every column `factor` times as wide, to the nearest point.
     mutating func scaleWidths(by factor: CGFloat) {
         for index in columns.indices {
             columns[index].width = (columns[index].width * factor).rounded()
+            columns[index].wanted = columns[index].wanted.map { ($0 * factor).rounded() }
         }
     }
 
@@ -182,7 +189,7 @@ nonisolated struct Lane: Equatable {
     mutating func unstack(_ id: Int) -> Bool {
         guard let index = column(of: id), columns[index].ids.count > 1 else { return false }
         columns[index].ids.removeAll { $0 == id }
-        columns.insert(Column(ids: [id], width: columns[index].width), at: index + 1)
+        columns.insert(Column(ids: [id], width: columns[index].width, wanted: columns[index].wanted), at: index + 1)
         return true
     }
 
@@ -192,10 +199,10 @@ nonisolated struct Lane: Equatable {
     mutating func drop(_ id: Int, from left: CGFloat, to right: CGFloat) -> Bool {
         guard let index = column(of: id), let target = dropIndex(of: id, from: left, to: right) else { return false }
         let before = columns
-        let width = columns[index].width
+        let (width, wanted) = (columns[index].width, columns[index].wanted)
         columns[index].ids.removeAll { $0 == id }
         if columns[index].ids.isEmpty { columns.remove(at: index) }
-        columns.insert(Column(ids: [id], width: width), at: target)
+        columns.insert(Column(ids: [id], width: width, wanted: wanted), at: target)
         return columns != before
     }
 
@@ -234,12 +241,15 @@ nonisolated struct Lane: Equatable {
         offset += distance
     }
 
-    /// Makes the row fit a display `viewWidth` wide: no column is wider than the display, and
-    /// the row never scrolls past either end. Unless `followsFocus` is off, as for the overview
-    /// following a swipe, the focused window is wholly in view after the shortest scroll that gets it there.
+    /// Makes the row fit a display `viewWidth` wide: no column is wider than the display, though
+    /// one made narrower for that gets its width back on a wider one, and the row never scrolls
+    /// past either end. Unless `followsFocus` is off, as for the overview following a swipe, the
+    /// focused window is wholly in view after the shortest scroll that gets it there.
     mutating func fit(viewWidth: CGFloat, followsFocus: Bool = true) {
         for index in columns.indices {
-            columns[index].width = min(columns[index].width, viewWidth)
+            let wanted = columns[index].wanted ?? columns[index].width
+            columns[index].width = min(wanted, viewWidth)
+            columns[index].wanted = wanted > viewWidth ? wanted : nil
         }
         var start: CGFloat = 0
         for column in columns {

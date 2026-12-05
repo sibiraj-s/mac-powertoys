@@ -81,6 +81,30 @@ nonisolated struct LaneBoard {
 
     /// Each display's lane for the Space showing now, as an index into `lanes`.
     private var active: [String: Int] = [:]
+    /// The lanes of displays that went away, kept whole, order, widths and all, to be put back
+    /// when their display is found again, as when a monitor is turned off and on.
+    private var parked: [Parked] = []
+
+    private struct Parked {
+        var lane: Lane
+        let since: Date
+        /// How wide the part of its display that windows can use was, to keep its widths in
+        /// proportion when the gap changes; nil when that wasn't known.
+        let areaWidth: CGFloat?
+    }
+
+    /// How long a display's lanes are kept once it's gone, in seconds: a day, as for a laptop
+    /// away from its desk. One that comes back later, or a display macOS put up for a moment
+    /// that's found again, mustn't take windows from the rows they've been in since.
+    static let parkedLife: TimeInterval = 24 * 60 * 60
+    /// The width of the part of each display windows can use, as last seen, by display.
+    private var areaWidths: [String: CGFloat] = [:]
+    /// Windows of a lane put back while they were in another display's row, which they were left
+    /// in: the display and where they sat there, for when macOS moves them back to it.
+    private var homecoming: [Int: (display: String, seat: Lane.Seat)] = [:]
+    /// Until when macOS may be moving and resizing windows by itself, as it does while displays
+    /// come and go and after waking: a change found to a window then isn't the user's or its app's.
+    private var reshuffleEnds = Date.distantPast
     /// The frame last asked of each window, and the one it took.
     private var requested: [Int: CGRect] = [:]
     private var settled: [Int: CGRect] = [:]
@@ -143,9 +167,19 @@ nonisolated struct LaneBoard {
 
     // MARK: Following the screen
 
+    /// Says macOS may move and resize windows by itself until `end`. Only a window being dragged
+    /// counts as moved till then; the rest are put back in their rows.
+    mutating func expectReshuffle(until end: Date) {
+        reshuffleEnds = max(reshuffleEnds, end)
+    }
+
+    private func isReshuffling(at now: Date) -> Bool {
+        now < reshuffleEnds
+    }
+
     /// Whether a lane's display isn't among those there are now. Waking the Mac, or a display
-    /// being found again, can leave one out for a moment; looking at the windows then would
-    /// drop its rows, which there's no getting back.
+    /// being found again, can leave one out for a moment; looking at the windows then would put
+    /// its rows away and have its windows join another display's for that moment.
     func isMissingADisplay(in snapshot: LaneSnapshot) -> Bool {
         lanes.contains { lane in !snapshot.displays.contains { $0.key == lane.displayKey } }
     }
@@ -163,14 +197,34 @@ nonisolated struct LaneBoard {
         seen = Dictionary(windows.map { ($0.id, $0.frame) }) { first, _ in first }
         owners = Dictionary(windows.compactMap { window in window.owner.map { (window.id, $0) } }) { first, _ in first }
         let present = Set(windows.map(\.id))
-        lanes.removeAll { lane in lane.isEmpty || !snapshot.displays.contains { $0.key == lane.displayKey } }
+        // A display's lanes leave with it, but are kept for when it's back.
+        let isShown = { (lane: Lane) in snapshot.displays.contains { $0.key == lane.displayKey } }
+        parked += lanes.filter { !$0.isEmpty && !isShown($0) }.map { lane in
+            Parked(lane: lane, since: now, areaWidth: areaWidths[lane.displayKey])
+        }
+        parked.removeAll { now.timeIntervalSince($0.since) > Self.parkedLife }
+        lanes.removeAll { $0.isEmpty || !isShown($0) }
+        for display in snapshot.displays {
+            areaWidths[display.key] = display.area.width
+        }
+        unpark(snapshot)
 
-        // A window that isn't where it was put was moved by hand or by its app.
+        // A window that isn't where it was put was moved by hand or by its app, unless macOS is
+        // moving windows about, when only one being dragged was, or one macOS has put back on
+        // the display whose row it sat in.
+        let reshuffling = isReshuffling(at: now)
         for window in windows {
+            let display = Self.home(of: window.frame, in: snapshot.displays)
             guard let was = settled[window.id], !Self.near(window.frame, was),
+                !reshuffling || (afterDrag && Self.isUnderPointer(window.frame, in: snapshot))
+                    || (display != nil && homecoming[window.id]?.display == display?.key),
                 let index = lanes.firstIndex(where: { $0.contains(window.id) })
             else { continue }
-            if let display = Self.home(of: window.frame, in: snapshot.displays), display.key != lanes[index].displayKey {
+            if let display, display.key != lanes[index].displayKey {
+                // Back on the display whose row it was in before, it goes back to its place there.
+                if let back = homecoming.removeValue(forKey: window.id), back.display == display.key {
+                    seats[window.id] = back.seat
+                }
                 lanes[index].remove(window.id)
                 requested[window.id] = nil
                 settled[window.id] = nil
@@ -281,6 +335,41 @@ nonisolated struct LaneBoard {
         }
     }
 
+    /// Puts back the parked lanes of displays found again, as they were. A window in no other
+    /// display's row comes back with them, as do ones macOS has already put back on the display.
+    /// One in another display's row, where the user may have arranged it since, stays there
+    /// until macOS moves it back, when it takes its place again.
+    private mutating func unpark(_ snapshot: LaneSnapshot) {
+        let isShown = { (lane: Lane) in snapshot.displays.contains { $0.key == lane.displayKey } }
+        let back = parked.map(\.lane).filter(isShown)
+        guard !back.isEmpty else { return }
+        parked.removeAll { isShown($0.lane) }
+        for var lane in back {
+            let seatsThere = Dictionary(lane.ids.compactMap { id in lane.seat(of: id).map { (id, $0) } }) { first, _ in first }
+            for id in lane.ids {
+                let isElsewhere =
+                    lanes.contains { $0.contains(id) }
+                    && seen[id].map { Self.home(of: $0, in: snapshot.displays)?.key != lane.displayKey } == true
+                if isElsewhere {
+                    lane.remove(id)
+                    if let seat = seatsThere[id] { homecoming[id] = (lane.displayKey, seat) }
+                    continue
+                }
+                for index in lanes.indices { lanes[index].remove(id) }
+                for index in parked.indices { parked[index].lane.remove(id) }
+                // Where it was in the row it leaves means nothing in this one.
+                seats[id] = nil
+                homecoming[id] = nil
+                last[id] = nil
+                requested[id] = nil
+                tries[id] = nil
+            }
+            lanes.removeAll(where: \.isEmpty)
+            if !lane.isEmpty { lanes.append(lane) }
+        }
+        parked.removeAll { $0.lane.isEmpty }
+    }
+
     /// The closed window whose seat a window just shown in `lane` takes: one of the same app,
     /// on the same display, that was just where it is, and that sat among this row's windows,
     /// or alone in its row.
@@ -353,6 +442,8 @@ nonisolated struct LaneBoard {
     /// window that isn't where it was put may have been moved by hand.
     mutating func layout(_ snapshot: LaneSnapshot, afterDrag: Bool = false, now: Date = .now) -> [LaneMove] {
         let frames = Dictionary(snapshot.windows.map { ($0.id, $0.frame) }) { first, _ in first }
+        // A window macOS keeps moving about isn't one whose app won't stay put.
+        let reshuffling = isReshuffling(at: now)
         var released: [LaneMove] = []
         while true {
             let targets = targets(in: snapshot, frames: frames)
@@ -362,7 +453,7 @@ nonisolated struct LaneBoard {
             // Sent to the same frame before and it didn't stay, with nobody dragging it: its app
             // put it back. One that does so over and over is left alone, back where it started.
             let stubborn = pending.filter { target in
-                !(afterDrag && Self.isUnderPointer(target.current, in: snapshot))
+                !reshuffling && !(afterDrag && Self.isUnderPointer(target.current, in: snapshot))
                     && requested[target.id] == target.frame && recentTries(of: target.id, now: now) >= 4
             }
             guard stubborn.isEmpty else {
@@ -376,7 +467,7 @@ nonisolated struct LaneBoard {
             let moves = pending.map { target in
                 if requested[target.id] != target.frame {
                     tries[target.id] = nil
-                } else if !(afterDrag && Self.isUnderPointer(target.current, in: snapshot)) {
+                } else if !reshuffling, !(afterDrag && Self.isUnderPointer(target.current, in: snapshot)) {
                     tries[target.id] = (now, recentTries(of: target.id, now: now) + 1)
                 }
                 requested[target.id] = target.frame
@@ -513,6 +604,10 @@ nonisolated struct LaneBoard {
             guard before > 0, after > 0 else { continue }
             lanes[index].scaleWidths(by: after / before)
         }
+        for index in parked.indices {
+            guard let width = parked[index].areaWidth, width - old > 0, width - gap > 0 else { continue }
+            parked[index].lane.scaleWidths(by: (width - gap) / (width - old))
+        }
     }
 
     /// The height a window keeps when it doesn't fill its display's, if it's known.
@@ -548,7 +643,9 @@ nonisolated struct LaneBoard {
         if mates.contains(where: { mate in insists[mate].map { abs($0 - actual.width) > 1 } ?? false }) {
             lanes[index].unstack(id)
         }
-        lanes[index].setWidth(actual.width + gap, of: id)
+        // On a display too narrow for the column, the window's own width there says nothing of
+        // the column's on a wider one.
+        lanes[index].setWidth(actual.width + gap, of: id, keepingWanted: true)
         return true
     }
 
@@ -570,6 +667,10 @@ nonisolated struct LaneBoard {
         refused[tab.id] = refused[id]
         heights[tab.id] = heights[id]
         last[tab.id] = last[id]
+        // Its place in the row of a display that's gone, for when that's back.
+        for index in parked.indices {
+            parked[index].lane.replace(id, with: tab.id)
+        }
         forget(id)
     }
 
@@ -594,6 +695,11 @@ nonisolated struct LaneBoard {
         for index in lanes.indices {
             lanes[index].remove(id)
         }
+        for index in parked.indices {
+            parked[index].lane.remove(id)
+        }
+        parked.removeAll { $0.lane.isEmpty }
+        homecoming[id] = nil
         originals[id] = nil
         requested[id] = nil
         settled[id] = nil
@@ -680,7 +786,7 @@ nonisolated struct LaneBoard {
     /// letting go on a copy of the board: every other window where it was put, and this one
     /// with the keyboard, as it has while dragged. An app that limits its window's size may
     /// have it come to rest smaller. nil while it doesn't count as dragged along its row.
-    func dropTarget(of id: Int, at frame: CGRect, pointer: CGPoint?) -> CGRect? {
+    func dropTarget(of id: Int, at frame: CGRect, pointer: CGPoint?, now: Date = .now) -> CGRect? {
         guard let index = lanes.firstIndex(where: { $0.contains(id) }),
             dragDisplay(of: id, at: frame, in: lanes[index], pointer: pointer) != nil
         else { return nil }
@@ -699,7 +805,7 @@ nonisolated struct LaneBoard {
             windows: frames.sorted { $0.key < $1.key }.map { LaneSnapshot.Window(id: $0.key, frame: $0.value) },
             focused: id, mainDisplay: nil, pointer: pointer)
         var board = self
-        board.sync(snapshot, afterDrag: true)
+        board.sync(snapshot, afterDrag: true, now: now)
         return board.targets(in: snapshot, frames: frames).first { $0.id == id && $0.isShown }?.frame
     }
 
