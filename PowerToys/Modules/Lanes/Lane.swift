@@ -11,6 +11,10 @@ nonisolated struct Lane: Equatable {
         /// The width the column had before a display too narrow for it made it narrower, which
         /// it has again once there's room, as when a display comes back at its full size.
         var wanted: CGFloat? = nil
+        /// The width of the display that made it narrower. A window there can settle a little
+        /// narrower still, as one sizing in steps does, which it keeps rather than being asked
+        /// again for the display's width.
+        var narrowedFor: CGFloat? = nil
     }
 
     enum Side: Equatable {
@@ -141,7 +145,10 @@ nonisolated struct Lane: Equatable {
     mutating func setWidth(_ width: CGFloat, of id: Int, keepingWanted: Bool = false) {
         guard let index = column(of: id) else { return }
         columns[index].width = width
-        if !keepingWanted || width >= columns[index].wanted ?? 0 { columns[index].wanted = nil }
+        if !keepingWanted || width >= columns[index].wanted ?? 0 {
+            columns[index].wanted = nil
+            columns[index].narrowedFor = nil
+        }
     }
 
     /// Makes every column `factor` times as wide, to the nearest point.
@@ -149,6 +156,8 @@ nonisolated struct Lane: Equatable {
         for index in columns.indices {
             columns[index].width = (columns[index].width * factor).rounded()
             columns[index].wanted = columns[index].wanted.map { ($0 * factor).rounded() }
+            // Made narrower for a display of another width now, so for it again.
+            columns[index].narrowedFor = nil
         }
     }
 
@@ -189,7 +198,9 @@ nonisolated struct Lane: Equatable {
     mutating func unstack(_ id: Int) -> Bool {
         guard let index = column(of: id), columns[index].ids.count > 1 else { return false }
         columns[index].ids.removeAll { $0 == id }
-        columns.insert(Column(ids: [id], width: columns[index].width, wanted: columns[index].wanted), at: index + 1)
+        var column = columns[index]
+        column.ids = [id]
+        columns.insert(column, at: index + 1)
         return true
     }
 
@@ -199,10 +210,11 @@ nonisolated struct Lane: Equatable {
     mutating func drop(_ id: Int, from left: CGFloat, to right: CGFloat) -> Bool {
         guard let index = column(of: id), let target = dropIndex(of: id, from: left, to: right) else { return false }
         let before = columns
-        let (width, wanted) = (columns[index].width, columns[index].wanted)
+        var column = columns[index]
+        column.ids = [id]
         columns[index].ids.removeAll { $0 == id }
         if columns[index].ids.isEmpty { columns.remove(at: index) }
-        columns.insert(Column(ids: [id], width: width, wanted: wanted), at: target)
+        columns.insert(column, at: target)
         return columns != before
     }
 
@@ -248,8 +260,15 @@ nonisolated struct Lane: Equatable {
     mutating func fit(viewWidth: CGFloat, followsFocus: Bool = true) {
         for index in columns.indices {
             let wanted = columns[index].wanted ?? columns[index].width
-            columns[index].width = min(wanted, viewWidth)
-            columns[index].wanted = wanted > viewWidth ? wanted : nil
+            if wanted <= viewWidth {
+                columns[index].width = wanted
+                columns[index].wanted = nil
+                columns[index].narrowedFor = nil
+            } else if columns[index].narrowedFor != viewWidth || columns[index].width > viewWidth {
+                columns[index].width = viewWidth
+                columns[index].wanted = wanted
+                columns[index].narrowedFor = viewWidth
+            }
         }
         var start: CGFloat = 0
         for column in columns {

@@ -277,6 +277,21 @@ struct LaneTests {
         #expect(lane.columns.map(\.width) == [400, 300])
     }
 
+    @Test func windowSettlingNarrowerOnANarrowDisplayIsntAskedForItsWidthAgain() {
+        var lane = lane([1500, 300])
+        lane.fit(viewWidth: 1000)
+        #expect(lane.columns.map(\.width) == [1000, 300])
+        // Its app sizes it in steps, and it took a little less.
+        lane.setWidth(996, of: 1, keepingWanted: true)
+        lane.fit(viewWidth: 1000)
+        #expect(lane.columns.map(\.width) == [996, 300])
+        // A display of another width asks again, and one wide enough gives it its width back.
+        lane.fit(viewWidth: 1200)
+        #expect(lane.columns.map(\.width) == [1200, 300])
+        lane.fit(viewWidth: 1600)
+        #expect(lane.columns.map(\.width) == [1500, 300])
+    }
+
     @Test func narrowedColumnKeepsItsWidthThroughAWindowsOwnWidthAndAnUnstack() {
         var lane = lane([900, 300])
         lane.insert(3, at: Lane.Seat(mates: [1], row: 1, before: [], after: [2], width: 900), orAfter: nil)
@@ -1514,6 +1529,65 @@ struct LaneBoardTests {
         #expect(board.lane(on: "A")?.ids == [1, 2])
         #expect(board.lane(on: "B")?.ids == [3])
         #expect(frames[3]?.width == arranged[3]?.width)
+    }
+
+    @Test func windowsLeftInAnotherRowForgetTheirOldPlaceOnceMovedOrADayOn() {
+        var board = LaneBoard()
+        var frames: [Int: CGRect] = [
+            1: CGRect(x: 0, y: 0, width: 300, height: 300),
+            2: CGRect(x: 1200, y: 0, width: 250, height: 300),
+            3: CGRect(x: 1600, y: 0, width: 400, height: 300),
+        ]
+        var clock = Date(timeIntervalSinceReferenceDate: 0)
+        func step(displays: [LaneDisplay]? = nil) {
+            let shot = snapshot(frames, focused: 1, displays: displays)
+            board.sync(shot, now: clock)
+            for move in board.layout(shot, now: clock) {
+                frames[move.id] = move.frame
+                _ = board.settle(move.id, at: move.frame)
+            }
+        }
+        step(displays: [main, right])
+        // Undocked, its windows join the display left, and stay there once it's back.
+        frames[2] = CGRect(x: 300, y: 25, width: 250, height: 775)
+        frames[3] = CGRect(x: 600, y: 25, width: 400, height: 775)
+        clock += 1
+        step()
+        clock += 1
+        board.expectReshuffle(until: clock.addingTimeInterval(5))
+        step(displays: [main, right])
+        #expect(board.lane(on: "A")?.ids == [1, 2, 3])
+        // The user makes one wider where it is.
+        clock += 60
+        frames[3]?.size.width = 500
+        step(displays: [main, right])
+        // A day on, macOS moves both to the other display, as on waking: they aren't homecoming
+        // any more, so they're put back.
+        clock += LaneBoard.parkedLife
+        board.expectReshuffle(until: clock.addingTimeInterval(5))
+        frames[2] = CGRect(x: 1200, y: 100, width: 250, height: 775)
+        frames[3] = CGRect(x: 1300, y: 100, width: 500, height: 775)
+        step(displays: [main, right])
+        #expect(board.lane(on: "A")?.ids == [1, 2, 3])
+        #expect(board.lane(on: "B") == nil)
+    }
+
+    @Test func windowsInAnotherSpacesRowStayThereWhenTheirDisplayIsBack() {
+        var board = LaneBoard()
+        var first: [Int: CGRect] = [
+            1: CGRect(x: 0, y: 0, width: 300, height: 300),
+            2: CGRect(x: 1200, y: 0, width: 250, height: 300),
+        ]
+        arrange(&board, &first, focused: 1, displays: [main, right])
+        // Unplugged, its window joins the first Space's row on the display left.
+        first[2] = CGRect(x: 300, y: 25, width: 250, height: 775)
+        arrange(&board, &first, focused: 1)
+        #expect(board.lane(on: "A")?.ids == [1, 2])
+        // Plugged back in while another Space shows, where that row's windows aren't listed.
+        var second: [Int: CGRect] = [4: CGRect(x: 100, y: 0, width: 500, height: 300)]
+        arrange(&board, &second, focused: 4)
+        arrange(&board, &second, focused: 4, displays: [main, right])
+        #expect(board.lanes.map(\.ids) == [[1, 2], [4]])
     }
 
     @Test func windowsMovedAboutByMacOSKeepTheirRowsAndWidths() {

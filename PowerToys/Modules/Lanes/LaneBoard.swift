@@ -100,8 +100,9 @@ nonisolated struct LaneBoard {
     /// The width of the part of each display windows can use, as last seen, by display.
     private var areaWidths: [String: CGFloat] = [:]
     /// Windows of a lane put back while they were in another display's row, which they were left
-    /// in: the display and where they sat there, for when macOS moves them back to it.
-    private var homecoming: [Int: (display: String, seat: Lane.Seat)] = [:]
+    /// in: the display and where they sat there, for when macOS moves them back to it. Kept as
+    /// long as a parked lane, and only until the user moves the window.
+    private var homecoming: [Int: (display: String, seat: Lane.Seat, since: Date)] = [:]
     /// Until when macOS may be moving and resizing windows by itself, as it does while displays
     /// come and go and after waking: a change found to a window then isn't the user's or its app's.
     private var reshuffleEnds = Date.distantPast
@@ -203,11 +204,12 @@ nonisolated struct LaneBoard {
             Parked(lane: lane, since: now, areaWidth: areaWidths[lane.displayKey])
         }
         parked.removeAll { now.timeIntervalSince($0.since) > Self.parkedLife }
+        homecoming = homecoming.filter { now.timeIntervalSince($0.value.since) <= Self.parkedLife }
         lanes.removeAll { $0.isEmpty || !isShown($0) }
         for display in snapshot.displays {
             areaWidths[display.key] = display.area.width
         }
-        unpark(snapshot)
+        unpark(snapshot, now: now)
 
         // A window that isn't where it was put was moved by hand or by its app, unless macOS is
         // moving windows about, when only one being dragged was, or one macOS has put back on
@@ -215,16 +217,17 @@ nonisolated struct LaneBoard {
         let reshuffling = isReshuffling(at: now)
         for window in windows {
             let display = Self.home(of: window.frame, in: snapshot.displays)
-            guard let was = settled[window.id], !Self.near(window.frame, was),
-                !reshuffling || (afterDrag && Self.isUnderPointer(window.frame, in: snapshot))
-                    || (display != nil && homecoming[window.id]?.display == display?.key),
+            let byHand = !reshuffling || (afterDrag && Self.isUnderPointer(window.frame, in: snapshot))
+            let homeward = !byHand && display != nil && homecoming[window.id]?.display == display?.key
+            guard let was = settled[window.id], !Self.near(window.frame, was), byHand || homeward,
                 let index = lanes.firstIndex(where: { $0.contains(window.id) })
             else { continue }
+            // Moved by the user, it's where they want it now.
+            let back = homecoming.removeValue(forKey: window.id)
             if let display, display.key != lanes[index].displayKey {
-                // Back on the display whose row it was in before, it goes back to its place there.
-                if let back = homecoming.removeValue(forKey: window.id), back.display == display.key {
-                    seats[window.id] = back.seat
-                }
+                // Put back by macOS on the display whose row it was in before, it goes back to
+                // its place there.
+                if homeward, let back { seats[window.id] = back.seat }
                 lanes[index].remove(window.id)
                 requested[window.id] = nil
                 settled[window.id] = nil
@@ -339,7 +342,7 @@ nonisolated struct LaneBoard {
     /// display's row comes back with them, as do ones macOS has already put back on the display.
     /// One in another display's row, where the user may have arranged it since, stays there
     /// until macOS moves it back, when it takes its place again.
-    private mutating func unpark(_ snapshot: LaneSnapshot) {
+    private mutating func unpark(_ snapshot: LaneSnapshot, now: Date) {
         let isShown = { (lane: Lane) in snapshot.displays.contains { $0.key == lane.displayKey } }
         let back = parked.map(\.lane).filter(isShown)
         guard !back.isEmpty else { return }
@@ -347,12 +350,13 @@ nonisolated struct LaneBoard {
         for var lane in back {
             let seatsThere = Dictionary(lane.ids.compactMap { id in lane.seat(of: id).map { (id, $0) } }) { first, _ in first }
             for id in lane.ids {
+                // In another row, unless macOS has already put it back on this display.
                 let isElsewhere =
                     lanes.contains { $0.contains(id) }
-                    && seen[id].map { Self.home(of: $0, in: snapshot.displays)?.key != lane.displayKey } == true
+                    && seen[id].map { Self.home(of: $0, in: snapshot.displays)?.key != lane.displayKey } ?? true
                 if isElsewhere {
                     lane.remove(id)
-                    if let seat = seatsThere[id] { homecoming[id] = (lane.displayKey, seat) }
+                    if let seat = seatsThere[id] { homecoming[id] = (lane.displayKey, seat, now) }
                     continue
                 }
                 for index in lanes.indices { lanes[index].remove(id) }
