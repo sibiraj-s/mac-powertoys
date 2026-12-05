@@ -98,7 +98,7 @@ final class AppState {
         keys = KeysController(
             defaults: defaults, mappingStore: keyMapping, isTrusted: { permissions.currentStatus(.accessibility) == .granted })
         self.cleaner = cleaner ?? CleanerController(defaults: defaults)
-        self.apps = apps ?? AppsController()
+        self.apps = apps ?? AppsController(defaults: defaults)
         self.pinCrop =
             pinCrop
             ?? PinCropController(access: ScreenAccess(for: .pinCrop, permissions: permissions))
@@ -134,6 +134,7 @@ final class AppState {
         if enabledModules.contains(.scrollMouse) { scrollMouse.start() }
         if enabledModules.contains(.keys) { keys.start() }
         if enabledModules.contains(.displaysAudio) { self.displaysAudio.start() }
+        if enabledModules.contains(.apps) { self.apps.scheduler.start() }
         // Turned off with the helper still held, as when the app quit before letting go of it.
         if !enabledModules.contains(.network) { network.stop() }
         updateNetworkSpeed()
@@ -234,6 +235,7 @@ final class AppState {
         case .scrollMouse: enabled ? scrollMouse.start() : scrollMouse.stop()
         case .keys: enabled ? keys.start() : keys.stop()
         case .displaysAudio: enabled ? displaysAudio.start() : displaysAudio.stop()
+        case .apps: enabled ? apps.scheduler.start() : apps.scheduler.stop()
         case .network:
             if enabled {
                 Task { await network.refresh() }

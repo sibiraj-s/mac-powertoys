@@ -1,8 +1,10 @@
 import Foundation
 import Observation
+import Synchronization
 
-/// Checks the installed apps for newer versions when asked; nothing runs in the background, but a
-/// check that has started finishes even if the page that asked closes.
+/// Checks the installed apps for newer versions when asked: by the Apps page, or by the update
+/// schedule while no page is open. A check that has started finishes even if the page that asked
+/// closes, and a second caller waits for it.
 @Observable
 final class AppUpdateChecker {
     let list: InstalledAppList
@@ -13,6 +15,8 @@ final class AppUpdateChecker {
     private(set) var checkedCount = 0
     private(set) var isChecking = false
     private(set) var checkedAt: Date?
+    /// Whether the last check tried to download anything and every download failed, as offline.
+    private(set) var wasOffline = false
 
     @ObservationIgnored private let fetch: AppUpdates.Fetch
     @ObservationIgnored private let findBrew: @Sendable () -> String?
@@ -70,7 +74,13 @@ final class AppUpdateChecker {
         let apps = list.apps
         // Apps can share an address, as JetBrains' IDEs share its list of releases.
         let downloads = UpdateDownloads(fetch)
-        let fetch: AppUpdates.Fetch = { try await downloads.data($0) }
+        let tally = Mutex((tried: 0, succeeded: 0))
+        let fetch: AppUpdates.Fetch = { request in
+            tally.withLock { $0.tried += 1 }
+            let data = try await downloads.data(request)
+            tally.withLock { $0.succeeded += 1 }
+            return data
+        }
         let catalog = await Self.catalog(
             for: apps, fetch: fetch, brew: findBrew(), storeUpdates: readStoreUpdates, storeLastCheck: readStoreLastCheck)
         let readInfo = readInfo
@@ -92,6 +102,7 @@ final class AppUpdateChecker {
         // Apps gone since the last check drop out.
         statuses = fresh
         checkedAt = .now
+        wasOffline = tally.withLock { $0.tried > 0 && $0.succeeded == 0 }
     }
 
     @concurrent

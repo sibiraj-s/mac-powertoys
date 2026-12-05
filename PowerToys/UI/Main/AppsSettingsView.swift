@@ -34,6 +34,7 @@ struct AppsSettingsView: View {
                 .fixedSize()
                 Spacer()
                 if list.isLoading || updates.isChecking { ProgressView().controlSize(.small) }
+                ScheduleButton(scheduler: state.apps.scheduler)
                 Menu {
                     Button("Check for Updates") { Task { await updates.check() } }
                         .disabled(updates.isChecking)
@@ -138,6 +139,119 @@ struct AppsSettingsView: View {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(command, forType: .string)
             copied = "Copied “\(command)”. Run it in Terminal to update \(app.name)."
+        }
+    }
+}
+
+/// A bell that opens the update schedule, filled while one is set.
+private struct ScheduleButton: View {
+    let scheduler: AppUpdateScheduler
+    @State private var isOpen = false
+
+    var body: some View {
+        let isOn = scheduler.schedule.frequency != .never
+        Button {
+            isOpen.toggle()
+        } label: {
+            Image(systemName: isOn ? "bell.fill" : "bell")
+        }
+        .buttonStyle(.borderless)
+        .help(isOn ? "Checking for updates \(scheduler.schedule.frequency.title.lowercased())" : "Check for updates on a schedule")
+        .accessibilityLabel("Update schedule")
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            ScheduleForm(scheduler: scheduler)
+        }
+    }
+}
+
+/// How often to check for updates on their own, and when, with a notification for each new one.
+private struct ScheduleForm: View {
+    @Environment(AppState.self) private var state
+    @Bindable var scheduler: AppUpdateScheduler
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Check for Updates").font(.system(size: 13, weight: .semibold))
+            Picker("Check", selection: $scheduler.schedule.frequency) {
+                ForEach(AppUpdateSchedule.Frequency.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if scheduler.schedule.frequency != .never {
+                HStack(spacing: 6) {
+                    if scheduler.schedule.frequency == .weekly {
+                        Picker("Day", selection: $scheduler.schedule.weekday) {
+                            ForEach(weekdays, id: \.number) { Text($0.name).tag($0.number) }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        Text("at")
+                    }
+                    DatePicker("Time", selection: time, displayedComponents: .hourAndMinute)
+                        .labelsHidden()
+                }
+            }
+
+            Text(hint)
+                .font(.system(size: 11))
+                .foregroundStyle(Palette.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if scheduler.schedule.frequency != .never, scheduler.notificationsAllowed == false {
+                HStack(spacing: 6) {
+                    Label("Notifications are off for \(AppInfo.name).", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                    Button("Open Settings") { NSWorkspace.shared.open(AppUpdateNotifications.settingsURL) }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+                }
+            }
+        }
+        .controlSize(.small)
+        .font(.system(size: 12))
+        .padding(14)
+        .frame(width: 280, alignment: .leading)
+        .task { await scheduler.refreshNotificationAccess() }
+    }
+
+    private var hint: String {
+        guard scheduler.schedule.frequency != .never else {
+            return "Updates are found only when you check, or open this page for the first time."
+        }
+        guard state.isEnabled(.apps) else { return "Turn on Apps to check on this schedule." }
+        let next = (scheduler.plannedCheck ?? scheduler.nextCheck).map { date in
+            "Next check \(date.formatted(.relative(presentation: .named))), "
+                + "\(date.formatted(.dateTime.weekday(.wide).hour().minute()))."
+        }
+        return [next, "You’ll get a notification when a new update is found."].compactMap(\.self).joined(separator: " ")
+    }
+
+    /// The time of day, on today's date, as the time picker takes it.
+    private var time: Binding<Date> {
+        Binding(
+            get: {
+                Calendar.current.date(
+                    bySettingHour: scheduler.schedule.hour, minute: scheduler.schedule.minute, second: 0, of: .now) ?? .now
+            },
+            set: { date in
+                // One change, not one for the hour and another for the minute.
+                let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+                var changed = scheduler.schedule
+                changed.hour = parts.hour ?? changed.hour
+                changed.minute = parts.minute ?? changed.minute
+                scheduler.schedule = changed
+            })
+    }
+
+    /// The days of the week in the order the locale starts its week.
+    private var weekdays: [(number: Int, name: String)] {
+        let calendar = Calendar.current
+        let names = calendar.weekdaySymbols
+        return (0..<7).map { offset in
+            let number = (calendar.firstWeekday - 1 + offset) % 7 + 1
+            return (number, names[number - 1])
         }
     }
 }

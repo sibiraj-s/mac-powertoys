@@ -1016,6 +1016,35 @@ struct AppUpdatesTests {
         #expect(checker.available.map(\.name) == ["Feedy"])
     }
 
+    @Test func aCheckWhoseDownloadsAllFailWasOffline() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "AppUpdatesTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let contents = root.appending(path: "Feedy.app/Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        try (["CFBundleIdentifier": "com.example.Feedy"] as NSDictionary).write(to: contents.appending(path: "Info.plist"))
+        let feed = feedURL
+        let data = appcast("<item><sparkle:version>2</sparkle:version></item>")
+        func checker(online: Bool) -> AppUpdateChecker {
+            AppUpdateChecker(
+                list: InstalledAppList(folders: [root], readsDetails: false),
+                fetch: { _ in
+                    guard online else { throw URLError(.notConnectedToInternet) }
+                    return data
+                },
+                findBrew: { nil }, readInfo: { _ in .init(shortVersion: "1", build: "1", feed: feed) },
+                readStoreUpdates: { [:] }, readStoreLastCheck: { .now })
+        }
+        let offline = checker(online: false)
+        await offline.check()
+        #expect(offline.wasOffline)
+        #expect(AppUpdateScheduler.result(of: offline).wasOffline)
+
+        let online = checker(online: true)
+        await online.check()
+        #expect(!online.wasOffline)
+        #expect(AppUpdateScheduler.result(of: online).available.map(\.name) == ["Feedy"])
+    }
+
     @MainActor
     @Test func checkerFindsEachAppsStatus() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "AppUpdatesTests-\(UUID().uuidString)")

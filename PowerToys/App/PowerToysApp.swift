@@ -86,6 +86,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // again after, in case SwiftUI installed its own handler in between.
     func applicationWillFinishLaunching(_ notification: Notification) {
         installURLHandler()
+        // Before launch finishes, so a click on a notification that launched the app is heard.
+        AppUpdateNotifications.shared.install()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
